@@ -236,6 +236,8 @@ object UssdRunner {
         if (Regex("depot de .{0,40}a ete effectue avec succes").containsMatchIn(t)) return true
         if (Regex("vous avez envoye .{0,40}vers le").containsMatchIn(t)) return true
         if (Regex("(effectue|effectuee|envoye|transfere) avec succes").containsMatchIn(t)) return true
+        // Écran final ORANGE après confirmation de l'écran « transaction identique »
+        if (Regex("orange vous confirme votre operation").containsMatchIn(t)) return true
         return false
     }
 
