@@ -275,7 +275,7 @@ class YapsonService : Service() {
         Prefs.currentOperationId = op.id
         val result = withContext(Dispatchers.Main) {
             suspendCancellableCoroutine<UssdRunner.UssdResult> { cont ->
-                UssdRunner.runSteps(applicationContext, op.id, op.ussdSteps!!, simSlot = op.simSlot, opType = "DEPOT") { r ->
+                UssdRunner.runSteps(applicationContext, op.id, op.ussdSteps!!, simSlot = op.simSlot, opType = "DEPOT", confirmDuplicate = true) { r ->
                     if (cont.isActive) cont.resume(r)
                 }
             }

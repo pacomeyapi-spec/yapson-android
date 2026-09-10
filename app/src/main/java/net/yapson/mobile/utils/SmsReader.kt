@@ -162,9 +162,26 @@ object SmsReader {
         return "SMS $senderContains visibles → sans filtre: $sansFiltre | subId=$subId: $avecSub | slot=$slot: $avecSlot"
     }
 
-    /** Vrai si le SMS annonce un transfert réussi. */
+    /**
+     * Vrai si le SMS annonce un transfert réussi.
+     *
+     * Formats ORANGE constatés :
+     *  - ancien  : « … effectué avec succès … »
+     *  - nouveau (sept. 2026, nom du bénéficiaire ajouté, plus de mot « succès ») :
+     *    « Transfert de 2500.00 F vers FATIMATA 0716711693 . Frais : 0.00F.
+     *      Ref : PP260910.1753.C05901. Solde:6.80 F. … Orange Money CI vous remercie. »
+     *  - « Le transfert de 4000.00 FCFA vers le 07… »
+     * Un SMS contenant un marqueur d'échec (« n'a pas été accepté », « échec »,
+     * « insuffisant »…) n'est JAMAIS un succès.
+     */
     fun isSuccess(body: String): Boolean {
-        val b = body.lowercase()
-        return b.contains("succes") || b.contains("succès") || b.contains("reussi") || b.contains("réussi")
+        val b = java.text.Normalizer.normalize(body.lowercase(), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "").replace(Regex("\\s+"), " ")
+        if (Regex("(echec|echoue|insuffisant|n'?a pas ete|pas ete accepte|refuse|impossible|annule|invalide|incorrect|non abouti|plafond|montant maximum|limite)").containsMatchIn(b)) return false
+        if (b.contains("succes") || b.contains("reussi")) return true
+        // Transfert SORTANT confirmé : « transfert de <montant> F(CFA) vers … » avec référence ou solde.
+        if (Regex("transfert de [\\d\\s.,]+ ?f(cfa)? vers ").containsMatchIn(b) &&
+            (b.contains("ref") || b.contains("solde"))) return true
+        return false
     }
 }

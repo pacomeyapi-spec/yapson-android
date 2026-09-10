@@ -40,8 +40,10 @@ object UssdRunner {
         val inputs: ArrayDeque<String>,
         val errorKeywords: List<String>,
         val opType: String,                 // "DEPOT" ou "RETRAIT"
-        val onFinish: (UssdResult) -> Unit
+        val onFinish: (UssdResult) -> Unit,
+        val confirmDuplicate: Boolean = false  // auto-dépôt : répondre 1 à l'écran « transaction identique »
     ) {
+        @Volatile var duplicateConfirmed: Boolean = false
         @Volatile var lastActivityAt: Long = System.currentTimeMillis()
         @Volatile var finished: Boolean = false
         val transcript = StringBuilder()
@@ -95,6 +97,7 @@ object UssdRunner {
         simSlot: Int = 0,
         errorKeywords: List<String> = DEFAULT_ERROR_KEYWORDS,
         opType: String = "DEPOT",
+        confirmDuplicate: Boolean = false,
         onFinish: (UssdResult) -> Unit
     ) {
         if (isBusy()) {
@@ -115,7 +118,7 @@ object UssdRunner {
         val inputs = ArrayDeque<String>()
         for (i in 1 until clean.size) inputs.add(clean[i])
 
-        val s = Session(operationId, inputs, errorKeywords, opType, onFinish)
+        val s = Session(operationId, inputs, errorKeywords, opType, onFinish, confirmDuplicate)
         session = s
         lastCtx = ctx.applicationContext
         desiredSimSlot = simSlot
@@ -150,6 +153,19 @@ object UssdRunner {
         if (promptText.isNotEmpty()) {
             if (s.transcript.isNotEmpty()) s.transcript.append("\n---\n")
             s.transcript.append(promptText)
+        }
+
+        // Écran anti-doublon ORANGE : « Vous venez d'effectuer une transaction
+        // identique. Tapez 1: pour confirmer ou 2: pour annuler ».
+        // Sans ce cas, l'étape restante (« 444 ») y était saisie -> « Choix non
+        // disponible ». Réservé à l'AUTO-DÉPÔT (reversement du solde vers nos
+        // propres numéros) ; pour une opération d'agent, un vrai doublon reste
+        // bloqué (échec) comme avant. Une seule confirmation par session.
+        if (hasInputField && s.confirmDuplicate && !s.duplicateConfirmed && isDuplicatePrompt(promptText)) {
+            s.duplicateConfirmed = true
+            UssdLog.add("🔁 Écran « transaction identique » — confirmation (1)")
+            feed("1", true, false)
+            return
         }
 
         val matched = matchedKeyword(promptText, s.errorKeywords)
@@ -191,6 +207,13 @@ object UssdRunner {
             feed(null, false, true)
             finish(s, UssdResult(s.operationId, success, s.transcript.toString()))
         }
+    }
+
+    /** Écran ORANGE « transaction identique … 1: pour confirmer ». */
+    fun isDuplicatePrompt(text: String): Boolean {
+        val t = nrm(text)
+        return Regex("transaction identique").containsMatchIn(t) &&
+               Regex("1\\s*:?\\s*pour confirmer").containsMatchIn(t)
     }
 
     /** Normalisation (minuscules, sans accents) pour l'analyse des messages. */
