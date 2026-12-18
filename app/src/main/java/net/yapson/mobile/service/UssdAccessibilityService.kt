@@ -62,6 +62,29 @@ class UssdAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    /** Paquet de l'application au premier plan (nom seulement, aucune lecture de son contenu). */
+    fun foregroundPackage(): String = try { rootInActiveWindow?.packageName?.toString() ?: "" } catch (_: Exception) { "" }
+
+    /**
+     * Capture de l'écran entier (Android 11+), équivalente aux boutons de capture du
+     * téléphone : n'interagit avec aucune application.
+     */
+    fun captureScreen(done: (android.graphics.Bitmap?) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) { done(null); return }
+        try {
+            takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    val bmp = try {
+                        val hw = android.graphics.Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                        hw?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                    } catch (_: Exception) { null } finally { try { result.hardwareBuffer.close() } catch (_: Exception) {} }
+                    done(bmp)
+                }
+                override fun onFailure(errorCode: Int) { done(null) }
+            })
+        } catch (_: Exception) { done(null) }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || !UssdRunner.isBusy()) return
 

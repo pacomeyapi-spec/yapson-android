@@ -19,11 +19,17 @@ class NotificationListenerService : NotificationListenerService() {
 
         // Vérifier si c'est un package Wave surveillé
         val wavePackages = Prefs.wavePackages.split(",").map { it.trim() }
-        if (!wavePackages.contains(pkg)) return
+        // Toute application Wave (Wave Perso Côte d'Ivoire compris), en plus de la liste réglée.
+        if (!wavePackages.contains(pkg) && !pkg.contains("wave", ignoreCase = true)) return
 
         val extras = sbn.notification?.extras ?: return
         val title = extras.getCharSequence("android.title")?.toString() ?: ""
-        val text = extras.getCharSequence("android.text")?.toString() ?: ""
+        // Texte COMPLET : la notification « Transfert réussi! » tient sur plusieurs lignes
+        // (montant, destinataire et numéro, frais, référence) ; android.text n'a que la 1re.
+        val big = extras.getCharSequence("android.bigText")?.toString()
+        val lines = extras.getCharSequenceArray("android.textLines")?.joinToString("\n") { it.toString() }
+        val short = extras.getCharSequence("android.text")?.toString()
+        val text = listOf(big, lines, short).firstOrNull { !it.isNullOrBlank() } ?: ""
 
         if (text.isBlank()) return
 

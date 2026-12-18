@@ -115,6 +115,28 @@ object ApiClient {
         }
     }
 
+    // ─── Preuve (capture floutée) d'un transfert Wave ────────────────
+    fun sendProof(operationId: String, imageB64: String?, foreground: String, error: String?): Boolean {
+        return try {
+            val payload = mapOf(
+                "operationId" to operationId,
+                "image" to (imageB64 ?: ""),
+                "foreground" to foreground,
+                "error" to (error ?: ""),
+                "takenAt" to System.currentTimeMillis()
+            )
+            val req = Request.Builder()
+                .url("$baseUrl/api/android/proof")
+                .header("x-device-token", deviceToken)
+                .post(gson.toJson(payload).toRequestBody(JSON))
+                .build()
+            client.newCall(req).execute().use { it.isSuccessful }
+        } catch (e: Exception) {
+            Log.e(TAG, "sendProof error: ${e.message}")
+            false
+        }
+    }
+
     // ─── Remonter le résultat d'une opération USSD ──────────────────
     /** Envoi brut d'un rapport déjà sérialisé. */
     private fun postReport(json: String): Boolean {

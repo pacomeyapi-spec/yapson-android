@@ -199,6 +199,12 @@ class YapsonService : Service() {
         // Remonter le résultat au backend (la plateforme met à jour la transaction).
         ApiClient.report(taken.id, result.success, result.finalText, result.error)
 
+        // Transfert Wave confirmé (« Envoyé! … recevra … F ») : vraie capture de Wave
+        // Perso, solde et QR floutés, envoyée comme preuve. Aucune action dans Wave.
+        if (net.yapson.mobile.utils.WaveProof.shouldCapture(taken, result.finalText)) {
+            net.yapson.mobile.utils.WaveProof.captureAndSend(taken) { log(it) }
+        }
+
         currentOperation = null
         Prefs.currentOperationId = ""
     }
