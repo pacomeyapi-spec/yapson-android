@@ -111,11 +111,20 @@ class YapsonService : Service() {
                     // le solde lu dans le dernier SMS +454, en boucle (pas de poll d'opérations).
                     val auto = ApiClient.getAutoConfig()
                     if (auto != null && auto.enabled) {
-                        runAutoDepot(auto)
+                        // COUPE-CIRCUIT « code secret erroné » : on ne retente RIEN tant que
+                        // la coupure tient (3 saisies fausses bloqueraient le compte ORANGE).
+                        // Tient même serveur injoignable ; levée quand le serveur annonce
+                        // l'auto-dépôt désactivé, c'est-à-dire avant toute réactivation.
+                        if (Prefs.autoHaltedWrongPin) {
+                            log("\u26d4 Auto-dépôt COUPÉ (code secret erroné) — corrige le PIN puis réactive depuis la console")
+                        } else {
+                            runAutoDepot(auto)
+                        }
                         updateNotification(lastLog)
                         delay(auto.intervalSec.coerceAtLeast(15) * 1000L)
                         continue
                     }
+                    if (auto != null && !auto.enabled && Prefs.autoHaltedWrongPin) Prefs.autoHaltedWrongPin = false
 
                     // Chercher une opération PENDING
                     val pending = ApiClient.getPendingOperations()
@@ -215,6 +224,19 @@ class YapsonService : Service() {
      *  - ensuite : lit le solde du dernier SMS +454 et dépose tout (multiple de 10 F).
      * NTFY est envoyé sur tout échec, avec la raison tirée du SMS +454.
      */
+    /**
+     * ORANGE : « Le code secret est erroné ». On arrête l'auto-dépôt SUR-LE-CHAMP,
+     * dès la 1re erreur : trois saisies fausses font bloquer le compte. Le serveur
+     * coupe de son côté (il reçoit le même verdict) ; ce drapeau local protège
+     * aussi quand le réseau est coupé et que le rapport ne part pas.
+     */
+    private fun haltWrongPin(cfg: AutoConfig, texte: String) {
+        Prefs.autoHaltedWrongPin = true
+        log("\u26d4 Auto-dépôt COUPÉ : code secret erroné — aucune nouvelle tentative")
+        Ntfy.push(cfg.ntfyTopic, "Yapson auto-depot COUPE",
+            "Code secret errone: auto-depot arrete des la 1re erreur (3 essais bloqueraient le compte Orange). Corrige le PIN MoMo dans la fiche de l'appareil, puis reactive. " + texte.take(100))
+    }
+
     private suspend fun runAutoDepot(cfg: AutoConfig) {
         // SIM choisie dans le dashboard : on lit le solde UNIQUEMENT sur cette SIM (subscriptionId),
         // sinon avec deux SIM du même opérateur on lirait le solde du mauvais compte.
@@ -288,6 +310,10 @@ class YapsonService : Service() {
         }
         ApiClient.report(op.id, result.success, result.finalText, result.error)
         Prefs.currentOperationId = ""
+        if (SmsReader.isWrongPin(result.finalText) || SmsReader.isWrongPin(result.error ?: "")) {
+            haltWrongPin(cfg, result.finalText.ifBlank { result.error ?: "" })
+            return
+        }
         if (!result.success) {
             log("❌ Auto-dépôt: USSD échec ${result.error}")
             Ntfy.push(cfg.ntfyTopic, "Yapson auto-depot ECHEC", "USSD ${amount}F: ${result.error ?: result.finalText.take(100)}")
@@ -324,6 +350,7 @@ class YapsonService : Service() {
             Ntfy.push(cfg.ntfyTopic, "Yapson auto-depot", "Dépôt ${amount}F: aucun SMS +454 reçu (timeout 90s)")
             return
         }
+        if (SmsReader.isWrongPin(confirm.body)) { haltWrongPin(cfg, confirm.body); return }
         if (SmsReader.isSuccess(confirm.body)) {
             log("✅ Auto-dépôt: ${amount}F confirmé")
             if (isProbe) { Prefs.autoProbeDone = true; Prefs.autoProbeSlot = cfg.simSlot; Prefs.autoLastSmsTs = tsBefore; Prefs.autoProbeFails = 0; Prefs.autoProbeAlerted = false } // la confirmation (plus récente) sera balayée au prochain cycle

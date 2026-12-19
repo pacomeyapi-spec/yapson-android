@@ -69,6 +69,14 @@ object Prefs {
         get() = _ctx?.let { prefs(it).getBoolean("auto_probe_alerted", false) } ?: false
         set(v) { _ctx?.let { prefs(it).edit().putBoolean("auto_probe_alerted", v).apply() } }
 
+    // Auto-dépôt COUPÉ localement : ORANGE a répondu « code secret erroné ».
+    // Trois saisies fausses bloquent le compte : on s'arrête dès la première,
+    // même si le serveur est injoignable. Le drapeau retombe dès que le serveur
+    // annonce l'auto-dépôt désactivé (donc avant toute réactivation manuelle).
+    var autoHaltedWrongPin: Boolean
+        get() = _ctx?.let { prefs(it).getBoolean("auto_halt_wrong_pin", false) } ?: false
+        set(v) { _ctx?.let { prefs(it).edit().putBoolean("auto_halt_wrong_pin", v).apply() } }
+
     // Rapports d'opérations non transmis (JSON), rejoués à chaque cycle
     var pendingReports: String
         get() = _ctx?.let { prefs(it).getString("pending_reports", "") } ?: ""

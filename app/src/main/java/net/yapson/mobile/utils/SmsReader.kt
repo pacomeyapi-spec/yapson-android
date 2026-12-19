@@ -174,6 +174,21 @@ object SmsReader {
      * Un SMS contenant un marqueur d'échec (« n'a pas été accepté », « échec »,
      * « insuffisant »…) n'est JAMAIS un succès.
      */
+    /**
+     * ORANGE annonce un CODE SECRET FAUX — à l'écran USSD comme par SMS (+454) :
+     * « Le code secret est errone. No de transaction : PP261219.1345.C95016… ».
+     * Trois saisies erronées font bloquer le compte : l'appelant doit arrêter
+     * l'auto-dépôt immédiatement. L'INVITE « Entrez votre code secret » n'en est
+     * pas un.
+     */
+    fun isWrongPin(text: String): Boolean {
+        val b = java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "").replace(Regex("\\s+"), " ")
+        if (Regex("(code secret|mot de passe|code pin|votre code)[^.]{0,30}\\b(errone|erronee|incorrect|incorrecte|invalide|faux|fausse|non valide)\\b").containsMatchIn(b)) return true
+        if (Regex("\\b(errone|incorrect|invalide)\\b[^.]{0,20}\\b(code secret|mot de passe|code pin)\\b").containsMatchIn(b)) return true
+        return Regex("(wrong pin|invalid pin|incorrect pin)").containsMatchIn(b)
+    }
+
     fun isSuccess(body: String): Boolean {
         val b = java.text.Normalizer.normalize(body.lowercase(), java.text.Normalizer.Form.NFD)
             .replace(Regex("\\p{Mn}+"), "").replace(Regex("\\s+"), " ")

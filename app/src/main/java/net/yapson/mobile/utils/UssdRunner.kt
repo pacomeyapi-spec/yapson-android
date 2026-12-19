@@ -77,6 +77,8 @@ object UssdRunner {
         "non autorisé", "non autorise", "not allowed", "interdit", "forbidden",
         "refusé", "refuse de", "rejet de",
         "pin incorrect", "code pin incorrect", "code incorrect", "wrong pin",
+        "code secret est errone", "code secret errone", "code secret incorrect",
+        "mot de passe incorrect", "mot de passe errone",
         "destinataire introuvable", "destinataire inexistant", "destinataire invalide",
         "numero introuvable", "numéro introuvable", "numero invalide", "numéro invalide",
         "transaction annulée", "transaction annulee", "annulé par",
