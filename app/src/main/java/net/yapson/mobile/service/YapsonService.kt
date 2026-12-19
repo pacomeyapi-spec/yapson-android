@@ -237,7 +237,21 @@ class YapsonService : Service() {
             "Code secret errone: auto-depot arrete des la 1re erreur (3 essais bloqueraient le compte Orange). Corrige le PIN MoMo dans la fiche de l'appareil, puis reactive. " + texte.take(100))
     }
 
+    /** Après un cycle raté, on laisse la session cassée se refermer avant de rappeler. */
+    private var autoCooldownUntil: Long = 0L
+    private val AUTO_COOLDOWN_MS = 90_000L
+
+    private fun autoCooldown(raison: String) {
+        autoCooldownUntil = System.currentTimeMillis() + AUTO_COOLDOWN_MS
+        log("\u23f3 Auto-dépôt: pause ${AUTO_COOLDOWN_MS / 1000}s après $raison (la session précédente doit se refermer)")
+    }
+
     private suspend fun runAutoDepot(cfg: AutoConfig) {
+        // Un cycle qui repart trop vite derrière une session cassée saisit ses
+        // étapes dans les champs de l'ancienne -> « Mauvais montant ! » puis une
+        // valeur dans le champ du code secret. D'où cette pause.
+        val reste = autoCooldownUntil - System.currentTimeMillis()
+        if (reste > 0) { log("⏳ Auto-dépôt: en pause encore ${reste / 1000}s"); return }
         // SIM choisie dans le dashboard : on lit le solde UNIQUEMENT sur cette SIM (subscriptionId),
         // sinon avec deux SIM du même opérateur on lirait le solde du mauvais compte.
         val rawSubId = SmsReader.subIdForSlot(applicationContext, cfg.simSlot)
@@ -315,6 +329,7 @@ class YapsonService : Service() {
             return
         }
         if (!result.success) {
+            autoCooldown("un échec USSD")
             log("❌ Auto-dépôt: USSD échec ${result.error}")
             Ntfy.push(cfg.ntfyTopic, "Yapson auto-depot ECHEC", "USSD ${amount}F: ${result.error ?: result.finalText.take(100)}")
             return
@@ -340,6 +355,7 @@ class YapsonService : Service() {
             delay(3000)
         }
         if (confirm == null) {
+            autoCooldown("une absence de SMS de confirmation")
             if (isProbe) Prefs.autoProbeFails = Prefs.autoProbeFails + 1
             SmsReader.resetSubIdCache()   // re-détecte le mode de lecture au prochain essai
             log("⚠️ Auto-dépôt: pas de SMS +454 de confirmation (timeout)")

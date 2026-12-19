@@ -44,6 +44,7 @@ object UssdRunner {
         val confirmDuplicate: Boolean = false  // auto-dépôt : répondre 1 à l'écran « transaction identique »
     ) {
         @Volatile var duplicateConfirmed: Boolean = false
+        @Volatile var skipStrayDialog: Boolean = false  // fermer le dialogue resté ouvert avant de composer
         @Volatile var lastActivityAt: Long = System.currentTimeMillis()
         @Volatile var finished: Boolean = false
         val transcript = StringBuilder()
@@ -79,11 +80,18 @@ object UssdRunner {
         "pin incorrect", "code pin incorrect", "code incorrect", "wrong pin",
         "code secret est errone", "code secret errone", "code secret incorrect",
         "mot de passe incorrect", "mot de passe errone",
+        // Séquence décalée : ORANGE n'attend pas ce qu'on lui envoie. Continuer à
+        // saisir finirait par mettre une valeur dans le champ du CODE SECRET ->
+        // compte bloqué au bout de trois fois. On arrête immédiatement.
+        "mauvais montant", "code ihm non valide",
         "destinataire introuvable", "destinataire inexistant", "destinataire invalide",
         "numero introuvable", "numéro introuvable", "numero invalide", "numéro invalide",
         "transaction annulée", "transaction annulee", "annulé par",
         "session expir", "transaction expir", "code expir"
     )
+
+    /** Dernier dialogue USSD vu hors session (reste d'une session précédente). */
+    @Volatile private var strayDialogSeenAt: Long = 0L
 
     fun isBusy(): Boolean = session?.let { !it.finished } ?: false
 
@@ -137,6 +145,14 @@ object UssdRunner {
         try { notifyStart(ctx.applicationContext) } catch (_: Exception) {}
 
         dialStartedAt = System.currentTimeMillis()
+        // Un dialogue USSD était affiché dans les 8 dernières secondes alors
+        // qu'aucune session ne tournait : il est encore à l'écran. On le fermera
+        // au lieu d'y saisir notre 1re étape.
+        if (strayDialogSeenAt > 0 && dialStartedAt - strayDialogSeenAt < 8000) {
+            s.skipStrayDialog = true
+            UssdLog.add("⚠️ Reste d'une session précédente à l'écran — il sera fermé")
+        }
+        strayDialogSeenAt = 0L
         val ok = dialUssd(ctx, dialCode, simSlot)
         UssdLog.add(if (ok) "✓ Dial envoyé — attente du dialogue opérateur…" else "❌ Dial impossible (permission CALL_PHONE ?)")
         if (!ok) finish(s, UssdResult(operationId, false, "", "Impossible de composer le code (permission CALL_PHONE ?)"))
@@ -144,8 +160,25 @@ object UssdRunner {
 
     /** Appelé par le service d'accessibilité à chaque dialogue USSD lu. */
     fun onUssdDialog(promptText: String, hasInputField: Boolean, feed: (input: String?, submit: Boolean, dismiss: Boolean) -> Unit) {
-        val s = session ?: return
-        if (s.finished) return
+        val s = session
+        if (s == null || s.finished) {
+            // Dialogue USSD affiché alors qu'AUCUNE session n'est en cours : reste
+            // d'une session précédente (« Problème de connexion ou code IHM non
+            // valide »). S'il est encore là au moment où l'on compose, nos étapes
+            // partiraient dans ses champs -> « Mauvais montant ! » puis une valeur
+            // dans le champ du code secret. On note l'instant pour l'écarter.
+            strayDialogSeenAt = System.currentTimeMillis()
+            return
+        }
+        // 1er dialogue de la session alors qu'un dialogue traînait déjà au moment
+        // du dial : c'est le reste de la session précédente, on le ferme et on
+        // attend celui de NOTRE appel.
+        if (s.skipStrayDialog) {
+            s.skipStrayDialog = false
+            UssdLog.add("🧹 Dialogue d'une session précédente — fermeture avant de reprendre")
+            feed(null, false, true)
+            return
+        }
         s.lastActivityAt = System.currentTimeMillis()
 
         val hash = promptText.hashCode()
