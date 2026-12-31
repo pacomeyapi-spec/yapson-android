@@ -119,9 +119,15 @@ object WaveProof {
 
     /** Encadre la transaction d'un trait orange (sans fond : la ligne reste d'origine). */
     private fun frame(bmp: Bitmap, row: Rect) {
-        val pad = 10f
-        val r = RectF(maxOf(4f, row.left + pad / 2), row.top - pad, minOf(bmp.width - 4f, row.right - pad / 2), row.bottom + pad)
-        Canvas(bmp).drawRoundRect(r, 22f, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 7f; color = Color.rgb(255, 120, 0) })
+        // Le cadre passe AUTOUR du texte (marges), jamais dessus : nom, numéro, montant et date restent lisibles.
+        val stroke = maxOf(4f, bmp.width * 0.005f)
+        val mx = bmp.width * 0.022f + stroke
+        val my = bmp.height * 0.010f + stroke
+        val r = RectF(
+            maxOf(stroke, row.left - mx), maxOf(stroke, row.top - my),
+            minOf(bmp.width - stroke, row.right + mx), minOf(bmp.height - stroke, row.bottom + my)
+        )
+        Canvas(bmp).drawRoundRect(r, 24f, 24f, Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = stroke; color = Color.rgb(255, 120, 0) })
     }
 
     /** Texte de la notification Wave, tel quel (sans la ligne du solde). */
