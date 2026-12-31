@@ -66,6 +66,45 @@ class UssdAccessibilityService : AccessibilityService() {
     fun foregroundPackage(): String = try { rootInActiveWindow?.packageName?.toString() ?: "" } catch (_: Exception) { "" }
 
     /**
+     * LECTURE SEULE de l'écran de Wave (aucun appui) : position de la ligne d'historique
+     * qui porte ce numéro (8 derniers chiffres). Renvoie le cadre de la ligne entière
+     * (on remonte au conteneur assez large), ou null.
+     */
+    fun findRowBounds(tail8: String): android.graphics.Rect? {
+        if (tail8.length < 8) return null
+        return try {
+            val root = rootInActiveWindow ?: return null
+            if (!(root.packageName?.toString() ?: "").contains("wave", ignoreCase = true)) return null
+            val screenW = resources.displayMetrics.widthPixels
+            var found: android.view.accessibility.AccessibilityNodeInfo? = null
+            val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+            queue.add(root)
+            var seen = 0
+            while (queue.isNotEmpty() && seen < 3000) {
+                val n = queue.removeFirst(); seen++
+                val txt = (n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "")
+                if (txt.filter { it.isDigit() }.contains(tail8)) {
+                    val r = android.graphics.Rect(); n.getBoundsInScreen(r)
+                    // la plus haute à l'écran = la plus récente
+                    if (found == null) found = n else { val fr = android.graphics.Rect(); found!!.getBoundsInScreen(fr); if (r.top < fr.top) found = n }
+                }
+                for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+            }
+            var node = found ?: return null
+            val r = android.graphics.Rect(); node.getBoundsInScreen(r)
+            var level = 0
+            while (r.width() < screenW * 0.7 && level < 4) {
+                val parent = node.parent ?: break
+                val pr = android.graphics.Rect(); parent.getBoundsInScreen(pr)
+                if (pr.height() > r.height() * 4 && r.height() > 0) break // on sortirait de la ligne
+                node = parent; r.set(pr); level++
+            }
+            if (r.width() < screenW * 0.7) { r.left = 0; r.right = screenW } // ligne pleine largeur
+            if (r.isEmpty) null else r
+        } catch (_: Exception) { null }
+    }
+
+    /**
      * Capture de l'écran entier (Android 11+), équivalente aux boutons de capture du
      * téléphone : n'interagit avec aucune application.
      */

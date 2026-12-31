@@ -34,6 +34,8 @@ class NotificationListenerService : NotificationListenerService() {
         if (text.isBlank()) return
 
         Log.d(TAG, "Notification Wave: [$pkg] $title | $text")
+        // Mémorisé pour la preuve d'un transfert Wave (texte complet, même si la notification est effacée ensuite).
+        net.yapson.mobile.utils.WaveNotifStore.add(title, text, sbn.postTime)
 
         // Envoyer au backend
         scope.launch {

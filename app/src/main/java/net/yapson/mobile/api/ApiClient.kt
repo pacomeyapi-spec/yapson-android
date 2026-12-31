@@ -116,14 +116,17 @@ object ApiClient {
     }
 
     // ─── Preuve (capture floutée) d'un transfert Wave ────────────────
-    fun sendProof(operationId: String, imageB64: String?, foreground: String, error: String?): Boolean {
+    fun sendProof(operationId: String, imageB64: String?, foreground: String, error: String?, notifText: String? = null, notifAt: Long = 0L, rowFound: Boolean? = null): Boolean {
         return try {
             val payload = mapOf(
                 "operationId" to operationId,
                 "image" to (imageB64 ?: ""),
                 "foreground" to foreground,
                 "error" to (error ?: ""),
-                "takenAt" to System.currentTimeMillis()
+                "takenAt" to System.currentTimeMillis(),
+                "notifText" to (notifText ?: ""),
+                "notifAt" to notifAt,
+                "rowFound" to (rowFound ?: false)
             )
             val req = Request.Builder()
                 .url("$baseUrl/api/android/proof")
