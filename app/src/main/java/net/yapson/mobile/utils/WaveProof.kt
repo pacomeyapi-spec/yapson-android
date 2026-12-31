@@ -17,9 +17,6 @@ import net.yapson.mobile.api.ApiClient
 import net.yapson.mobile.model.Operation
 import net.yapson.mobile.service.UssdAccessibilityService
 import java.io.ByteArrayOutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import kotlin.coroutines.resume
 
 /**
@@ -27,22 +24,18 @@ import kotlin.coroutines.resume
  * l'écran et on fait une capture, comme les boutons de capture du téléphone.
  *
  * Image envoyée :
- *  1. la LIGNE de la transaction dans l'historique de Wave Perso (« À <nom> <numéro>
- *     −<montant>F »), retrouvée par le numéro, surlignée, avec 2 lignes de contexte ;
- *     le solde et le QR ne sont jamais dans le recadrage ;
- *  2. dessous, un encadré « Notification Wave reçue sur le téléphone » avec le texte
- *     complet de la notification (sans la ligne du solde) : montant, nom, numéro,
- *     date, frais, référence Wave.
- * Si la ligne est introuvable : l'encadré seul. Si rien : ancienne capture floutée,
- * ou la raison de l'absence (alerte côté serveur).
+ *  1. l'écran ENTIER de Wave Perso, solde et QR floutés, la transaction (« À <nom>
+ *     <numéro> −<montant>F » + sa date) ENCADRÉE d'un trait (ligne d'origine, sans fond) ;
+ *  2. dessous, le texte de la notification Wave tel quel (sans la ligne du solde) :
+ *     montant, nom, numéro, date, frais, référence Wave.
+ * Ligne introuvable : capture floutée sans cadre. Wave pas à l'écran : le texte seul.
+ * Rien : la raison de l'absence (alerte côté serveur).
  */
 object WaveProof {
 
     // Ancienne capture (secours) : bande solde + QR à flouter (fractions de hauteur).
     private const val BAND_TOP = 0.085f
     private const val BAND_BOTTOM = 0.365f
-    // Le recadrage ne remonte jamais au-dessus de cette hauteur (solde et QR exclus).
-    private const val MIN_CROP_TOP = 0.40f
     private const val NOTIF_WAIT_MS = 10_000L   // attente max de la notification Wave
     private const val AFTER_NOTIF_MS = 1_500L   // Wave met sa liste à jour
     private const val NO_NOTIF_EXTRA_MS = 0L
@@ -94,21 +87,21 @@ object WaveProof {
                 sendBoxOnly(op, notif, notifText, fg, log) ?: ApiClient.sendProof(op.id, null, fg, "Wave Perso n'était pas ouvert à l'écran", notifText, notifAt)
                 return
             }
-            // 2) la ligne de l'historique (lecture seule) puis la capture
-            val row = svc.findRowBounds(tail)
+            // 2) repères de l'écran (lecture seule) puis la capture
+            val lay = svc.readWaveLayout(tail)
             val shot = suspendCancellableCoroutine<Bitmap?> { cont -> svc.captureScreen { b -> if (cont.isActive) cont.resume(b) } }
             if (shot == null) {
                 sendBoxOnly(op, notif, notifText, fg, log) ?: ApiClient.sendProof(op.id, null, fg, "Capture d'écran refusée par le téléphone", notifText, notifAt)
                 return
             }
-            val parts = mutableListOf<Bitmap>()
-            val rowOk = row != null && row.bottom <= shot.height && row.top >= (shot.height * MIN_CROP_TOP).toInt() - row.height()
-            if (rowOk) parts.add(cropRow(shot, row!!))
-            if (notif != null) parts.add(notifBox(notif, notifText ?: "", if (parts.isNotEmpty()) parts[0].width else shot.width))
-            val img = when {
-                parts.isNotEmpty() -> stack(parts)
-                else -> redact(shot) // secours : ancienne capture floutée
-            }
+            val row = lay.row
+            val blurTo = lay.blurBottom?.takeIf { it > shot.height * 0.15f && it < shot.height * 0.6f }
+            val rowOk = row != null && row.bottom <= shot.height && row.top > (blurTo ?: (shot.height * BAND_BOTTOM).toInt())
+            val screen = redact(shot, blurTo)
+            if (rowOk) frame(screen, row!!)
+            val parts = mutableListOf(screen)
+            if (notif != null) parts.add(notifBox(notifText ?: "", screen.width))
+            val img = stack(parts)
             val ok = ApiClient.sendProof(op.id, toJpegBase64(img), fg, null, notifText, notifAt, rowOk)
             log(if (ok) "📷 Preuve envoyée${if (rowOk) "" else " (ligne non trouvée)"}${if (notif != null) "" else " (sans notification)"}" else "📷 Échec d'envoi de la preuve")
         } catch (e: Exception) {
@@ -119,43 +112,31 @@ object WaveProof {
     /** Sans capture possible : l'encadré de la notification seul, s'il existe. */
     private fun sendBoxOnly(op: Operation, notif: WaveNotifStore.Notif?, notifText: String?, fg: String, log: (String) -> Unit): Boolean? {
         if (notif == null) return null
-        val ok = ApiClient.sendProof(op.id, toJpegBase64(notifBox(notif, notifText ?: "", 1080)), fg, null, notifText, notif.at, false)
+        val ok = ApiClient.sendProof(op.id, toJpegBase64(notifBox(notifText ?: "", 1080)), fg, null, notifText, notif.at, false)
         log(if (ok) "📷 Preuve envoyée (notification seule)" else "📷 Échec d'envoi de la preuve")
         return ok
     }
 
-    /** Recadre sur la ligne (+2 lignes au-dessus en contexte), surligne la ligne. */
-    private fun cropRow(shot: Bitmap, row: Rect): Bitmap {
-        val h = shot.height; val w = shot.width
-        val rh = maxOf(row.height(), (h * 0.03f).toInt())
-        val minTop = (h * MIN_CROP_TOP).toInt()
-        val top = maxOf(minTop, row.top - rh * 2).coerceAtMost(maxOf(0, row.top))
-        val bottom = minOf(h, row.bottom + rh / 2)
-        val out = Bitmap.createBitmap(shot, 0, top, w, maxOf(1, bottom - top)).copy(Bitmap.Config.ARGB_8888, true)
-        val c = Canvas(out)
-        val r = RectF(6f, (row.top - top).toFloat() - 4f, (w - 6).toFloat(), (row.bottom - top).toFloat() + 4f)
-        c.drawRoundRect(r, 18f, 18f, Paint().apply { color = Color.argb(60, 255, 196, 0) })
-        c.drawRoundRect(r, 18f, 18f, Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 6f; color = Color.rgb(255, 150, 0) })
-        return out
+    /** Encadre la transaction d'un trait orange (sans fond : la ligne reste d'origine). */
+    private fun frame(bmp: Bitmap, row: Rect) {
+        val pad = 10f
+        val r = RectF(maxOf(4f, row.left + pad / 2), row.top - pad, minOf(bmp.width - 4f, row.right - pad / 2), row.bottom + pad)
+        Canvas(bmp).drawRoundRect(r, 22f, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 7f; color = Color.rgb(255, 120, 0) })
     }
 
-    /** Encadré lisible avec le texte de la notification Wave reçue. */
-    private fun notifBox(n: WaveNotifStore.Notif, text: String, width: Int): Bitmap {
+    /** Texte de la notification Wave, tel quel (sans la ligne du solde). */
+    private fun notifBox(text: String, width: Int): Bitmap {
         val w = width.coerceIn(600, 1440)
         val pad = (w * 0.045f).toInt()
-        val head = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(90, 100, 115); textSize = w * 0.030f }
         val body = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(20, 24, 31); textSize = w * 0.038f }
-        val quand = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.FRANCE).format(Date(n.at))
         val inner = w - pad * 3
-        val hl = StaticLayout.Builder.obtain("Notification Wave reçue sur le téléphone · $quand", 0, ("Notification Wave reçue sur le téléphone · $quand").length, head, inner).setAlignment(Layout.Alignment.ALIGN_NORMAL).build()
         val bl = StaticLayout.Builder.obtain(text, 0, text.length, body, inner).setAlignment(Layout.Alignment.ALIGN_NORMAL).setLineSpacing(0f, 1.15f).build()
-        val hgt = pad + hl.height + pad / 2 + bl.height + pad
+        val hgt = pad + bl.height + pad
         val bmp = Bitmap.createBitmap(w, hgt, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         c.drawColor(Color.rgb(242, 246, 250))
-        c.drawRect(0f, 0f, (pad / 3).toFloat(), hgt.toFloat(), Paint().apply { color = Color.rgb(29, 200, 238) }) // liseré Wave
-        c.save(); c.translate((pad * 2).toFloat(), pad.toFloat()); hl.draw(c); c.restore()
-        c.save(); c.translate((pad * 2).toFloat(), (pad + hl.height + pad / 2).toFloat()); bl.draw(c); c.restore()
+        c.drawRect(0f, 0f, (pad / 3).toFloat(), hgt.toFloat(), Paint().apply { color = Color.rgb(29, 200, 238) })
+        c.save(); c.translate((pad * 2).toFloat(), pad.toFloat()); bl.draw(c); c.restore()
         return bmp
     }
 
@@ -173,11 +154,13 @@ object WaveProof {
         return out
     }
 
-    /** Secours : floute la bande solde + QR (pixellisation forte), le reste intact. */
-    private fun redact(src: Bitmap): Bitmap {
+    /** Floute solde + QR (pixellisation forte), le reste intact. */
+    private fun redact(src: Bitmap, blurBottom: Int? = null): Bitmap {
         val bmp = src.copy(Bitmap.Config.ARGB_8888, true)
         val w = bmp.width; val h = bmp.height
-        val top = (h * BAND_TOP).toInt(); val bottom = (h * BAND_BOTTOM).toInt()
+        // du dessous de la barre d'état jusqu'au bas de la carte QR (lu à l'écran), sinon bande fixe
+        val top = (h * (if (blurBottom != null) 0.045f else BAND_TOP)).toInt()
+        val bottom = if (blurBottom != null) minOf(h, blurBottom + (h * 0.012f).toInt()) else (h * BAND_BOTTOM).toInt()
         if (bottom > top) {
             val band = Bitmap.createBitmap(bmp, 0, top, w, bottom - top)
             val tiny = Bitmap.createScaledBitmap(band, maxOf(1, w / 48), maxOf(1, (bottom - top) / 48), true)

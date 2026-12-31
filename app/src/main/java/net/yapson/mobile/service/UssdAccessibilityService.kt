@@ -65,43 +65,61 @@ class UssdAccessibilityService : AccessibilityService() {
     /** Paquet de l'application au premier plan (nom seulement, aucune lecture de son contenu). */
     fun foregroundPackage(): String = try { rootInActiveWindow?.packageName?.toString() ?: "" } catch (_: Exception) { "" }
 
+    /** Repères lus sur l'écran de Wave (lecture seule). */
+    data class WaveLayout(val row: android.graphics.Rect?, val blurBottom: Int?)
+
     /**
-     * LECTURE SEULE de l'écran de Wave (aucun appui) : position de la ligne d'historique
-     * qui porte ce numéro (8 derniers chiffres). Renvoie le cadre de la ligne entière
-     * (on remonte au conteneur assez large), ou null.
+     * LECTURE SEULE de l'écran de Wave (aucun appui) :
+     *  - cadre de la ligne d'historique qui porte ce numéro (8 derniers chiffres),
+     *    date/heure de la ligne comprise ;
+     *  - bas de la carte QR (texte « Scanner »), pour flouter solde + QR jusque-là.
      */
-    fun findRowBounds(tail8: String): android.graphics.Rect? {
-        if (tail8.length < 8) return null
+    fun readWaveLayout(tail8: String): WaveLayout {
         return try {
-            val root = rootInActiveWindow ?: return null
-            if (!(root.packageName?.toString() ?: "").contains("wave", ignoreCase = true)) return null
+            val root = rootInActiveWindow ?: return WaveLayout(null, null)
+            if (!(root.packageName?.toString() ?: "").contains("wave", ignoreCase = true)) return WaveLayout(null, null)
             val screenW = resources.displayMetrics.widthPixels
-            var found: android.view.accessibility.AccessibilityNodeInfo? = null
+            data class N(val node: android.view.accessibility.AccessibilityNodeInfo, val txt: String, val r: android.graphics.Rect)
+            val all = ArrayList<N>()
             val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
             queue.add(root)
-            var seen = 0
-            while (queue.isNotEmpty() && seen < 3000) {
-                val n = queue.removeFirst(); seen++
-                val txt = (n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "")
-                if (txt.filter { it.isDigit() }.contains(tail8)) {
-                    val r = android.graphics.Rect(); n.getBoundsInScreen(r)
-                    // la plus haute à l'écran = la plus récente
-                    if (found == null) found = n else { val fr = android.graphics.Rect(); found!!.getBoundsInScreen(fr); if (r.top < fr.top) found = n }
-                }
+            while (queue.isNotEmpty() && all.size < 3000) {
+                val n = queue.removeFirst()
+                val txt = ((n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "")).trim()
+                val r = android.graphics.Rect(); n.getBoundsInScreen(r)
+                all.add(N(n, txt, r))
                 for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
             }
-            var node = found ?: return null
-            val r = android.graphics.Rect(); node.getBoundsInScreen(r)
-            var level = 0
-            while (r.width() < screenW * 0.7 && level < 4) {
-                val parent = node.parent ?: break
-                val pr = android.graphics.Rect(); parent.getBoundsInScreen(pr)
-                if (pr.height() > r.height() * 4 && r.height() > 0) break // on sortirait de la ligne
-                node = parent; r.set(pr); level++
+            // bas de la carte QR : libellé « Scanner »
+            val scan = all.filter { it.txt.equals("Scanner", ignoreCase = true) || it.txt.startsWith("Scanner", ignoreCase = true) }.minByOrNull { it.r.top }
+            val blurBottom = scan?.r?.bottom
+            // ligne de la transaction : la plus haute qui porte le numéro
+            var row: android.graphics.Rect? = null
+            if (tail8.length >= 8) {
+                val hit = all.filter { it.txt.filter { c -> c.isDigit() }.contains(tail8) && !it.r.isEmpty }.minByOrNull { it.r.top }
+                if (hit != null) {
+                    var node = hit.node
+                    val r = android.graphics.Rect(hit.r)
+                    var level = 0
+                    while (r.width() < screenW * 0.7 && level < 4) {
+                        val parent = node.parent ?: break
+                        val pr = android.graphics.Rect(); parent.getBoundsInScreen(pr)
+                        if (pr.height() > hit.r.height() * 4 && hit.r.height() > 0) break
+                        node = parent; r.set(pr); level++
+                    }
+                    // date/heure juste sous la ligne (« 31 déc., 13:44 »)
+                    val h = maxOf(1, hit.r.height())
+                    val heure = Regex("\\d{1,2}:\\d{2}")
+                    all.filter { heure.containsMatchIn(it.txt) && it.r.top >= hit.r.top && it.r.top <= hit.r.bottom + h * 3 / 2 && it.r.height() < h * 3 }
+                        .forEach { r.union(it.r) }
+                    // montant à droite (« -200F »)
+                    all.filter { it.r.centerY() in hit.r.top..hit.r.bottom && Regex("^-?\\s*[\\d.\\s]+\\s*F$").matches(it.txt) }.forEach { r.union(it.r) }
+                    if (r.width() < screenW * 0.7) { r.left = 0; r.right = screenW }
+                    row = r
+                }
             }
-            if (r.width() < screenW * 0.7) { r.left = 0; r.right = screenW } // ligne pleine largeur
-            if (r.isEmpty) null else r
-        } catch (_: Exception) { null }
+            WaveLayout(row, blurBottom)
+        } catch (_: Exception) { WaveLayout(null, null) }
     }
 
     /**
