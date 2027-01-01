@@ -23,6 +23,8 @@ data class Operation(
     val recipientName: String? = null,
     // Code à saisir (canal APP) — fourni par le serveur depuis le pin SIM
     val code: String? = null,
+    // Vraie capture du SMS de confirmation demandée par le bot (retrait avec justificatif, hors Wave)
+    val proofRequired: Boolean = false,
     @SerializedName("operatorConfig")
     val operatorConfig: OperatorConfig? = null
 )

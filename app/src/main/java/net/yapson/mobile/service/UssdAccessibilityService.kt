@@ -122,6 +122,61 @@ class UssdAccessibilityService : AccessibilityService() {
         } catch (_: Exception) { WaveLayout(null, null) }
     }
 
+    /** Un texte visible à l'écran, son cadre et son nœud (lecture seule). */
+    data class ScreenText(val node: AccessibilityNodeInfo, val text: String, val rect: android.graphics.Rect)
+
+    /**
+     * LECTURE SEULE de la fenêtre au premier plan : tous les textes visibles et leur
+     * cadre à l'écran. Aucun appui. Sert à la preuve SMS (Orange/MTN/Moov).
+     */
+    fun readScreenTexts(): List<ScreenText> {
+        return try {
+            val root = rootInActiveWindow ?: return emptyList()
+            val out = ArrayList<ScreenText>()
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var seen = 0
+            while (queue.isNotEmpty() && seen < 3000) {
+                val n = queue.removeFirst(); seen++
+                val txt = (n.text?.toString() ?: "").trim()
+                if (txt.isNotEmpty()) {
+                    val r = android.graphics.Rect(); n.getBoundsInScreen(r)
+                    if (!r.isEmpty) out.add(ScreenText(n, txt, r))
+                }
+                for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+            }
+            out
+        } catch (_: Exception) { emptyList() }
+    }
+
+    /**
+     * Cadre à l'écran des caractères [start, start+len) d'un texte (Android 8+, si
+     * l'appli SMS le fournit). Null si l'information n'est pas disponible.
+     */
+    fun charRange(node: AccessibilityNodeInfo, start: Int, len: Int): android.graphics.Rect? {
+        return try {
+            val key = AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY
+            val args = Bundle().apply {
+                putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, start)
+                putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, len)
+            }
+            if (!node.refreshWithExtraData(key, args)) return null
+            @Suppress("DEPRECATION")
+            val arr = node.extras.getParcelableArray(key) ?: return null
+            var u: android.graphics.Rect? = null
+            for (p in arr) {
+                val rf = p as? android.graphics.RectF ?: continue
+                if (rf.isEmpty) continue
+                val r = android.graphics.Rect(); rf.roundOut(r)
+                if (u == null) u = r else u.union(r)
+            }
+            u
+        } catch (_: Exception) { null }
+    }
+
+    /** Retour à l'écran d'accueil (action système, comme le bouton du téléphone). */
+    fun goHome() { try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) {} }
+
     /**
      * Capture de l'écran entier (Android 11+), équivalente aux boutons de capture du
      * téléphone : n'interagit avec aucune application.

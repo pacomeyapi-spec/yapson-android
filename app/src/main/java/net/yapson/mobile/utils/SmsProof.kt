@@ -1,0 +1,225 @@
+package net.yapson.mobile.utils
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.net.Uri
+import android.os.Build
+import android.provider.Telephony
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import net.yapson.mobile.api.ApiClient
+import net.yapson.mobile.model.Operation
+import net.yapson.mobile.service.UssdAccessibilityService
+import java.io.ByteArrayOutputStream
+import kotlin.coroutines.resume
+
+/**
+ * VRAIE capture du SMS de confirmation d'un envoi Orange / MTN / Moov, demandée par
+ * le bot quand le retrait exige un justificatif (operation.proofRequired).
+ *
+ *  1. retrouve dans la boîte de réception le SMS de confirmation de CET envoi
+ *     (numéro du client + message de réussite, reçu après le début de l'opération) ;
+ *  2. ouvre cette conversation dans l'appli SMS du téléphone ;
+ *  3. capture l'écran (Android 11+), comme les boutons de capture du téléphone ;
+ *  4. floute le « Nouveau Solde » et les AUTRES messages de la conversation
+ *     (d'autres clients), encadre le message de confirmation ;
+ *  5. envoie l'image à Yapless (même chemin que la preuve Wave), puis revient à
+ *     l'écran d'avant.
+ *
+ * Wave n'est jamais concerné (WaveProof s'en charge, inchangé).
+ * En cas d'impossibilité, la RAISON est envoyée : le bot n'envoie alors aucun
+ * reçu fabriqué et prévient l'administrateur.
+ */
+object SmsProof {
+
+    private const val SMS_WAIT_MS = 45_000L      // attente max du SMS de confirmation
+    private const val SCREEN_WAIT_MS = 8_000L    // attente de l'affichage de la conversation
+    private val SOLDE = Regex("(nouveau\\s+)?solde", RegexOption.IGNORE_CASE)
+
+    fun shouldCapture(op: Operation, ussdOk: Boolean): Boolean {
+        if (!op.proofRequired || !ussdOk) return false
+        if (!op.type.equals("DEPOT", ignoreCase = true)) return false
+        if (!op.channel.equals("USSD", ignoreCase = true)) return false
+        val o = op.operator.uppercase()
+        return !o.startsWith("WAVE")
+    }
+
+    private data class Found(val body: String, val address: String, val threadId: Long, val date: Long)
+
+    private fun tail8(phone: String) = phone.filter { it.isDigit() }.takeLast(8)
+
+    /** SMS de confirmation de cet envoi : numéro du client + réussite, reçu après [since]. */
+    private fun findConfirmation(ctx: Context, op: Operation, since: Long): Found? {
+        val tail = tail8(op.phoneNumber)
+        if (tail.length < 8) return null
+        val amount = op.amount.toLong().toString()
+        try {
+            val cols = arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE, Telephony.Sms.THREAD_ID)
+            ctx.contentResolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI, cols, Telephony.Sms.DATE + " > ?", arrayOf(since.toString()), Telephony.Sms.DATE + " DESC"
+            )?.use { c ->
+                val iA = c.getColumnIndex(Telephony.Sms.ADDRESS); val iB = c.getColumnIndex(Telephony.Sms.BODY)
+                val iD = c.getColumnIndex(Telephony.Sms.DATE); val iT = c.getColumnIndex(Telephony.Sms.THREAD_ID)
+                while (c.moveToNext()) {
+                    val body = c.getString(iB) ?: continue
+                    val digits = body.filter { it.isDigit() }
+                    if (!digits.contains(tail)) continue
+                    if (SmsReader.isIncomingTransfer(body) || !SmsReader.isSuccess(body)) continue
+                    // montant présent (100000 / 100 000 / 100000.00) : renforce la correspondance
+                    if (!body.replace(Regex("[\\s\\u00A0.,]"), "").contains(amount)) continue
+                    return Found(body, c.getString(iA) ?: "", c.getLong(iT), c.getLong(iD))
+                }
+            }
+        } catch (_: Exception) {}
+        return null
+    }
+
+    /** Ouvre la conversation dans l'appli SMS par défaut. */
+    private fun openConversation(ctx: Context, f: Found): Boolean {
+        val pkg = try { Telephony.Sms.getDefaultSmsPackage(ctx) } catch (_: Exception) { null }
+        val intents = listOf(
+            Intent(Intent.ACTION_VIEW, Uri.parse("content://mms-sms/conversations/${f.threadId}")),
+            Intent(Intent.ACTION_VIEW, Uri.parse("sms:" + Uri.encode(f.address)))
+        )
+        for (base in intents) {
+            for (withPkg in listOf(true, false)) {
+                if (withPkg && pkg == null) continue
+                try {
+                    val i = Intent(base).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    if (withPkg) i.setPackage(pkg)
+                    ctx.startActivity(i)
+                    return true
+                } catch (_: Exception) {}
+            }
+        }
+        return false
+    }
+
+    /** Remet l'appli qui était au premier plan (ex. Wave sur un téléphone mixte). */
+    private fun restore(ctx: Context, svc: UssdAccessibilityService?, prevPkg: String) {
+        try {
+            val low = prevPkg.lowercase()
+            val intent = if (prevPkg.isNotEmpty() && !low.contains("launcher") && prevPkg != ctx.packageName)
+                ctx.packageManager.getLaunchIntentForPackage(prevPkg) else null
+            if (intent != null) ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) else svc?.goHome()
+        } catch (_: Exception) { svc?.goHome() }
+    }
+
+    private suspend fun send(op: Operation, img: String?, fg: String, err: String?): Boolean {
+        // Le serveur n'accepte l'image qu'une fois l'opération RÉUSSIE (SMS traité) : on réessaie.
+        repeat(4) { k ->
+            if (withContext(Dispatchers.IO) { ApiClient.sendProof(op.id, img, fg, err, null, 0L, img != null) }) return true
+            if (img == null) return false
+            delay(5_000L * (k + 1))
+        }
+        return false
+    }
+
+    /** Capture et envoie la preuve (ou la raison de son absence). Ne lève jamais. */
+    suspend fun captureAndSend(ctx: Context, op: Operation, startedAt: Long, log: (String) -> Unit) {
+        val svc = UssdAccessibilityService.instance
+        val prevPkg = svc?.foregroundPackage() ?: ""
+        var opened = false
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) { send(op, null, "", "Capture impossible : Android 11 minimum"); return }
+            if (svc == null) { send(op, null, "", "Service d'accessibilité Yapson inactif"); return }
+
+            // 1) le SMS de confirmation de CET envoi
+            var f: Found? = null
+            val until = System.currentTimeMillis() + SMS_WAIT_MS
+            while (System.currentTimeMillis() < until) {
+                f = withContext(Dispatchers.IO) { findConfirmation(ctx, op, startedAt - 60_000L) }
+                if (f != null) break
+                delay(1_500)
+            }
+            if (f == null) { log("📷 SMS de confirmation introuvable"); send(op, null, prevPkg, "SMS de confirmation introuvable dans le téléphone"); return }
+
+            // 2) la conversation à l'écran
+            opened = withContext(Dispatchers.Main) { openConversation(ctx, f) }
+            if (!opened) { send(op, null, prevPkg, "Impossible d'ouvrir l'appli SMS"); return }
+            val tail = tail8(op.phoneNumber)
+            val key = f.body.trim().take(32)
+            var target: UssdAccessibilityService.ScreenText? = null
+            var texts: List<UssdAccessibilityService.ScreenText> = emptyList()
+            val until2 = System.currentTimeMillis() + SCREEN_WAIT_MS
+            while (System.currentTimeMillis() < until2) {
+                delay(700)
+                texts = svc.readScreenTexts()
+                target = texts.filter { it.text.contains(key) || (it.text.filter { c -> c.isDigit() }.contains(tail) && SmsReader.isSuccess(it.text)) }
+                    .maxByOrNull { it.rect.bottom }   // le plus récent est en bas
+                if (target != null) break
+            }
+            val fg = svc.foregroundPackage()
+            if (target == null) { log("📷 Message non affiché ($fg)"); send(op, null, fg, "Le message de confirmation ne s'est pas affiché dans l'appli SMS ($fg)"); return }
+            delay(400)
+
+            // 3) capture
+            val shot = suspendCancellableCoroutine<Bitmap?> { cont -> svc.captureScreen { b -> if (cont.isActive) cont.resume(b) } }
+            if (shot == null) { send(op, null, fg, "Capture d'écran refusée par le téléphone"); return }
+
+            // 4) floutage : solde + autres messages ; cadre autour du message
+            val bmp = shot.copy(Bitmap.Config.ARGB_8888, true)
+            val tr = Rect(target.rect)
+            val soldeIdx = SOLDE.find(target.text)?.range?.first
+            var soldeOk = soldeIdx == null
+            if (soldeIdx != null) {
+                val r = svc.charRange(target.node, soldeIdx, minOf(100, target.text.length - soldeIdx))
+                val band = if (r != null) Rect(tr.left, r.top - 4, tr.right, maxOf(r.bottom + 4, tr.bottom))
+                else {
+                    // Repli : position proportionnelle dans le texte, une ligne de marge au-dessus.
+                    val frac = soldeIdx.toFloat() / maxOf(1, target.text.length)
+                    val lineH = maxOf(24, (tr.height() * 0.12f).toInt())
+                    Rect(tr.left, (tr.top + tr.height() * frac).toInt() - lineH, tr.right, tr.bottom)
+                }
+                pixelate(bmp, band); soldeOk = true
+            }
+            for (t in texts) {
+                if (t.node == target.node) continue
+                if (t.text.length < 20) continue                      // heures, libellés courts : gardés
+                if (Rect.intersects(t.rect, tr)) continue
+                pixelate(bmp, t.rect)                                  // autres messages (autres clients)
+            }
+            frame(bmp, tr)
+            val ok = send(op, jpeg(bmp), fg, null)
+            log(if (ok) "📷 Vraie capture du SMS envoyée${if (soldeOk) "" else " (solde non repéré)"}" else "📷 Échec d'envoi de la capture SMS")
+        } catch (e: Exception) {
+            try { send(op, null, "", "Erreur capture SMS : ${e.message}") } catch (_: Exception) {}
+        } finally {
+            // Ne jamais laisser l'appli SMS au premier plan : le prochain USSD ne doit
+            // lire que sa propre fenêtre.
+            if (opened) { delay(300); withContext(Dispatchers.Main) { restore(ctx, svc, prevPkg) } }
+        }
+    }
+
+    private fun pixelate(bmp: Bitmap, r0: Rect) {
+        val r = Rect(r0); if (!r.intersect(0, 0, bmp.width, bmp.height) || r.width() < 2 || r.height() < 2) return
+        val band = Bitmap.createBitmap(bmp, r.left, r.top, r.width(), r.height())
+        val tiny = Bitmap.createScaledBitmap(band, maxOf(1, r.width() / 28), maxOf(1, r.height() / 28), true)
+        val big = Bitmap.createScaledBitmap(tiny, r.width(), r.height(), true)
+        Canvas(bmp).drawBitmap(big, null, r, Paint(Paint.FILTER_BITMAP_FLAG))
+    }
+
+    private fun frame(bmp: Bitmap, row: Rect) {
+        val stroke = maxOf(4f, bmp.width * 0.005f)
+        val m = bmp.width * 0.018f + stroke
+        val r = RectF(maxOf(stroke, row.left - m), maxOf(stroke, row.top - m), minOf(bmp.width - stroke, row.right + m), minOf(bmp.height - stroke, row.bottom + m))
+        Canvas(bmp).drawRoundRect(r, 24f, 24f, Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = stroke; color = Color.rgb(255, 120, 0) })
+    }
+
+    private fun jpeg(bmp: Bitmap): String {
+        val w = 720
+        val out = if (bmp.width > w) Bitmap.createScaledBitmap(bmp, w, (bmp.height * w.toFloat() / bmp.width).toInt(), true) else bmp
+        val bos = ByteArrayOutputStream()
+        out.compress(Bitmap.CompressFormat.JPEG, 85, bos)
+        return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+    }
+}

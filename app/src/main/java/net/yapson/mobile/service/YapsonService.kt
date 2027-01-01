@@ -189,6 +189,7 @@ class YapsonService : Service() {
         }
 
         log("📞 Séquence USSD: ${steps.size} étapes")
+        val opStartedAt = System.currentTimeMillis()
         // Pilotage via le service d'accessibilité (vraie navigation du menu USSD).
         // On attend la fin (succès / échec / timeout) avant de reprendre le poll.
         val result = withContext(Dispatchers.Main) {
@@ -212,6 +213,12 @@ class YapsonService : Service() {
         // Perso, solde et QR floutés, envoyée comme preuve. Aucune action dans Wave.
         if (net.yapson.mobile.utils.WaveProof.shouldCapture(taken, result.finalText)) {
             net.yapson.mobile.utils.WaveProof.captureAndSend(taken) { log(it) }
+        }
+
+        // Envoi Orange / MTN / Moov dont le bot exige un justificatif : vraie capture
+        // du SMS de confirmation (solde et autres messages floutés). Wave : inchangé.
+        if (net.yapson.mobile.utils.SmsProof.shouldCapture(taken, result.success)) {
+            net.yapson.mobile.utils.SmsProof.captureAndSend(applicationContext, taken, opStartedAt) { log(it) }
         }
 
         currentOperation = null
