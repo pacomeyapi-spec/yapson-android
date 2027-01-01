@@ -25,6 +25,13 @@ data class Operation(
     val code: String? = null,
     // Vraie capture du SMS de confirmation demandée par le bot (retrait avec justificatif, hors Wave)
     val proofRequired: Boolean = false,
+    // Mode retrait : « retrait » = ne saisir le code secret QUE sur un écran de
+    // confirmation de retrait, et ne jamais cliquer « Annuler ».
+    val guard: String? = null,
+    // Attente avant d'exécuter la validation (le temps que la demande parvienne)
+    val delaySec: Int = 0,
+    val spacingSec: Int = 0,
+    val skip: Boolean = false,
     @SerializedName("operatorConfig")
     val operatorConfig: OperatorConfig? = null
 )

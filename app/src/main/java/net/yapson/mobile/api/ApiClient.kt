@@ -237,6 +237,25 @@ object ApiClient {
         } catch (e: Exception) { Log.e(TAG, "autoDepot err: ${e.message}"); null }
     }
 
+    // ─── Mode retrait : demander le retrait (l'agent le lance) ──────
+    // On envoie le solde lu sur le SMS +454 ; le serveur fait lancer le retrait
+    // par l'agent configuré et renvoie l'opération de VALIDATION à exécuter ici.
+    fun createAutoRetrait(balance: Int): Operation? {
+        return try {
+            val payload = mapOf("balance" to balance)
+            val req = Request.Builder()
+                .url("$baseUrl/api/android/auto-retrait")
+                .header("x-device-token", deviceToken)
+                .post(gson.toJson(payload).toRequestBody(JSON))
+                .build()
+            val resp = client.newCall(req).execute()
+            val body = resp.body?.string()
+            if (!resp.isSuccessful) { Log.e(TAG, "autoRetrait http ${resp.code} $body"); return null }
+            if (body == null) return null
+            gson.fromJson(body, Operation::class.java)
+        } catch (e: Exception) { Log.e(TAG, "autoRetrait err: ${e.message}"); null }
+    }
+
     // ─── Heartbeat ──────────────────────────────────────────────────
     fun heartbeat(): Boolean {
         return try {

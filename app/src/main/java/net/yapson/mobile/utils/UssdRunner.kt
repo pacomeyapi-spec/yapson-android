@@ -41,7 +41,8 @@ object UssdRunner {
         val errorKeywords: List<String>,
         val opType: String,                 // "DEPOT" ou "RETRAIT"
         val onFinish: (UssdResult) -> Unit,
-        val confirmDuplicate: Boolean = false  // auto-dépôt : répondre 1 à l'écran « transaction identique »
+        val confirmDuplicate: Boolean = false, // auto-dépôt : répondre 1 à l'écran « transaction identique »
+        val guardRetrait: Boolean = false      // validation de retrait : code secret UNIQUEMENT sur l'écran attendu
     ) {
         @Volatile var duplicateConfirmed: Boolean = false
         @Volatile var skipStrayDialog: Boolean = false  // fermer le dialogue resté ouvert avant de composer
@@ -108,6 +109,7 @@ object UssdRunner {
         errorKeywords: List<String> = DEFAULT_ERROR_KEYWORDS,
         opType: String = "DEPOT",
         confirmDuplicate: Boolean = false,
+        guardRetrait: Boolean = false,
         onFinish: (UssdResult) -> Unit
     ) {
         if (isBusy()) {
@@ -128,7 +130,7 @@ object UssdRunner {
         val inputs = ArrayDeque<String>()
         for (i in 1 until clean.size) inputs.add(clean[i])
 
-        val s = Session(operationId, inputs, errorKeywords, opType, onFinish, confirmDuplicate)
+        val s = Session(operationId, inputs, errorKeywords, opType, onFinish, confirmDuplicate, guardRetrait)
         session = s
         lastCtx = ctx.applicationContext
         desiredSimSlot = simSlot
@@ -173,6 +175,12 @@ object UssdRunner {
         // 1er dialogue de la session alors qu'un dialogue traînait déjà au moment
         // du dial : c'est le reste de la session précédente, on le ferme et on
         // attend celui de NOTRE appel.
+        if (s.skipStrayDialog && s.guardRetrait) {
+            // En validation de retrait on ne ferme RIEN : « Annuler » annulerait la
+            // demande de retrait. Si l'écran affiché est déjà la confirmation
+            // poussée par ORANGE, on la traite normalement.
+            s.skipStrayDialog = false
+        }
         if (s.skipStrayDialog) {
             s.skipStrayDialog = false
             UssdLog.add("🧹 Dialogue d'une session précédente — fermeture avant de reprendre")
@@ -232,6 +240,14 @@ object UssdRunner {
             return
         }
 
+        // GARDE RETRAIT : on ne saisit JAMAIS le code secret sur un écran qui n'est
+        // pas une confirmation de retrait (aucune demande en attente, menu
+        // inattendu, reste d'une autre session). C'est ce qui a bloqué des comptes.
+        if (s.guardRetrait && hasInputField && s.inputs.size <= 1 && !isRetraitPrompt(promptText)) {
+            UssdLog.add("🛑 Écran inattendu pour une validation de retrait — aucune saisie")
+            finish(s, UssdResult(s.operationId, false, promptText, "Aucune demande de retrait à confirmer"))
+            return
+        }
         if (hasInputField && s.inputs.isNotEmpty()) {
             val next = s.inputs.removeFirst()
             UssdLog.add("➡️ Saisie: '$next' (reste ${s.inputs.size})")
@@ -242,6 +258,20 @@ object UssdRunner {
             feed(null, false, true)
             finish(s, UssdResult(s.operationId, success, s.transcript.toString()))
         }
+    }
+
+    /**
+     * Écran de confirmation d'un retrait lancé par un agent — les deux formes vues :
+     *  « Vous allez retirer 5000.00 FCFA, frais de transaction : 50.00. Veuillez
+     *    entrer votre code secret pour confirmer ou 2 pour annuler »
+     *  « Attention !!! Vous avez demandé un retrait sur votre compte Orange Money …
+     *    Pour confirmer votre retrait entrez votre code secret ou tapez 2 pour annuler. »
+     */
+    fun isRetraitPrompt(text: String): Boolean {
+        val t = nrm(text)
+        return Regex("vous allez retirer").containsMatchIn(t) ||
+               Regex("demande un retrait|demande. un retrait|retrait sur votre compte").containsMatchIn(t) ||
+               Regex("confirmer votre retrait").containsMatchIn(t)
     }
 
     /** Écran ORANGE « transaction identique … 1: pour confirmer ». */
@@ -273,6 +303,8 @@ object UssdRunner {
         if (Regex("(effectue|effectuee|envoye|transfere) avec succes").containsMatchIn(t)) return true
         // Écran final ORANGE après confirmation de l'écran « transaction identique »
         if (Regex("orange vous confirme votre operation").containsMatchIn(t)) return true
+        // Validation d'un retrait (#120#) : écran final.
+        if (Regex("vous allez recevoir les details de la transaction par sms").containsMatchIn(t)) return true
         return false
     }
 

@@ -117,6 +117,8 @@ class YapsonService : Service() {
                         // l'auto-dépôt désactivé, c'est-à-dire avant toute réactivation.
                         if (Prefs.autoHaltedWrongPin) {
                             log("\u26d4 Auto-dépôt COUPÉ (code secret erroné) — corrige le PIN puis réactive depuis la console")
+                        } else if (auto.mode == "retrait") {
+                            runAutoRetrait(auto)
                         } else {
                             runAutoDepot(auto)
                         }
@@ -251,6 +253,74 @@ class YapsonService : Service() {
     private fun autoCooldown(raison: String) {
         autoCooldownUntil = System.currentTimeMillis() + AUTO_COOLDOWN_MS
         log("\u23f3 Auto-dépôt: pause ${AUTO_COOLDOWN_MS / 1000}s après $raison (la session précédente doit se refermer)")
+    }
+
+    /**
+     * MODE RETRAIT — l'appareil ne pousse plus rien : il lit son solde, demande au
+     * serveur de faire lancer un retrait par l'agent, attend quelques secondes que
+     * la demande arrive chez ORANGE, puis la VALIDE (« #120# » + code secret).
+     * Deux étapes au lieu de six : le menu n'a presque plus l'occasion de se
+     * décaler, donc le code secret ne part plus dans le mauvais champ.
+     */
+    private suspend fun runAutoRetrait(cfg: AutoConfig) {
+        val reste = autoCooldownUntil - System.currentTimeMillis()
+        if (reste > 0) { log("⏳ Retrait auto: en attente encore ${reste / 1000}s"); return }
+
+        val rawSubId = SmsReader.subIdForSlot(applicationContext, cfg.simSlot)
+        val subId = SmsReader.effectiveSubId(applicationContext, cfg.simSlot, rawSubId)
+        val latest = SmsReader.lastFrom(applicationContext, "454", subId)
+        val tsBefore = latest?.ts ?: 0L
+
+        // 1re fois : un petit retrait sonde révèle le solde par SMS.
+        val sonde = !Prefs.autoProbeDone || Prefs.autoProbeSlot != cfg.simSlot
+        var solde = 0
+        if (!sonde) {
+            if (latest == null) { log("⏳ Retrait auto: aucun SMS +454"); return }
+            if (latest.ts <= Prefs.autoLastSmsTs) { log("⏳ Retrait auto: pas de nouveau SMS +454"); return }
+            val bal = SmsReader.parseSolde(latest.body)
+            if (bal == null) { log("⚠️ Retrait auto: solde illisible"); return }
+            solde = bal
+            val minimum = cfg.retraitMin + Math.ceil(cfg.retraitMin * cfg.retraitFeePct / 100.0).toInt()
+            if (solde < minimum) { log("⏳ Retrait auto: solde $solde < $minimum (retrait min ${cfg.retraitMin} + frais)"); return }
+            Prefs.autoLastSmsTs = latest.ts
+        } else {
+            Prefs.autoLastProbeAt = System.currentTimeMillis()
+            log("⚡ Retrait auto: retrait sonde ${cfg.probeAmount}F pour révéler le solde")
+        }
+
+        val op = ApiClient.createAutoRetrait(if (sonde) -1 else solde)
+        if (op == null) { autoCooldown("une demande de retrait refusée"); return }
+        if (op.skip || op.ussdSteps.isNullOrEmpty()) { log("⏳ Retrait auto: rien à retirer pour l'instant"); return }
+
+        // On laisse à la demande le temps d'arriver chez ORANGE avant de valider.
+        val attente = op.delaySec.coerceIn(0, 120)
+        if (attente > 0) { log("⏱ Retrait ${op.amount.toInt()}F lancé par l'agent — validation dans ${attente}s"); delay(attente * 1000L) }
+
+        Prefs.currentOperationId = op.id
+        val result = withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine<UssdRunner.UssdResult> { cont ->
+                UssdRunner.runSteps(applicationContext, op.id, op.ussdSteps!!, simSlot = op.simSlot,
+                    opType = "RETRAIT", guardRetrait = true) { r -> if (cont.isActive) cont.resume(r) }
+            }
+        }
+        ApiClient.report(op.id, result.success, result.finalText, result.error)
+        Prefs.currentOperationId = ""
+
+        // Une demande de retrait expire au bout de 3 minutes : on espace les cycles
+        // pour ne jamais se retrouver à valider une demande périmée.
+        autoCooldownUntil = System.currentTimeMillis() + op.spacingSec.coerceIn(30, 3600) * 1000L
+
+        if (SmsReader.isWrongPin(result.finalText) || SmsReader.isWrongPin(result.error ?: "")) {
+            haltWrongPin(cfg, result.finalText.ifBlank { result.error ?: "" }); return
+        }
+        if (!result.success) {
+            log("❌ Retrait auto: validation échouée — ${result.error ?: result.finalText.take(80)}")
+            Ntfy.push(cfg.ntfyTopic, "Yapson retrait ECHEC",
+                "Validation du retrait ${op.amount.toInt()}F: ${result.error ?: result.finalText.take(100)}")
+            return
+        }
+        log("✅ Retrait auto: ${op.amount.toInt()}F validé")
+        if (sonde) { Prefs.autoProbeDone = true; Prefs.autoProbeSlot = cfg.simSlot; Prefs.autoLastSmsTs = tsBefore; Prefs.autoProbeFails = 0 }
     }
 
     private suspend fun runAutoDepot(cfg: AutoConfig) {
