@@ -174,6 +174,21 @@ class UssdAccessibilityService : AccessibilityService() {
         } catch (_: Exception) { null }
     }
 
+    /** Rectangles écran de chaque caractère [start, start+len) — un par caractère visible. */
+    fun charRects(node: AccessibilityNodeInfo, start: Int, len: Int): List<android.graphics.Rect> {
+        return try {
+            val key = AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY
+            val args = Bundle().apply {
+                putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, start)
+                putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, len)
+            }
+            if (!node.refreshWithExtraData(key, args)) return emptyList()
+            @Suppress("DEPRECATION")
+            val arr = node.extras.getParcelableArray(key) ?: return emptyList()
+            arr.mapNotNull { p -> (p as? android.graphics.RectF)?.takeIf { !it.isEmpty }?.let { rf -> android.graphics.Rect().also { rf.roundOut(it) } } }
+        } catch (_: Exception) { emptyList() }
+    }
+
     /** Vrai si la fenêtre au premier plan contient un champ de saisie (conversation SMS ouverte). */
     fun hasEditableField(): Boolean {
         return try {

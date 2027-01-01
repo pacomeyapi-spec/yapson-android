@@ -57,6 +57,29 @@ object SmsProof {
 
     private fun tail8(phone: String) = phone.filter { it.isDigit() }.takeLast(8)
 
+    private fun norm(t: String) = java.text.Normalizer.normalize(t.lowercase(), java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{Mn}+"), "").replace(Regex("\\s+"), " ")
+
+    private val ECHEC = Regex("(echec|echoue|insuffisant|n'?a pas ete|pas ete accepte|refuse|impossible|annule|invalide|incorrect|non abouti|plafond|montant maximum)")
+
+    /**
+     * Confirmation d'un envoi, pour la capture : formats Orange (« reussi », « succes »,
+     * « transfert de … vers ») et MTN / Moov (« Vous avez envoye 43000 FCFA au … »).
+     * Propre à la capture : la détection du moteur USSD (SmsReader.isSuccess) n'est pas modifiée.
+     */
+    private fun isConfirmation(body: String): Boolean {
+        if (SmsReader.isSuccess(body)) return true
+        val b = norm(body)
+        if (ECHEC.containsMatchIn(b)) return false
+        return Regex("vous avez (envoye|transfere)\\s+[\\d\\s.,]+\\s*f").containsMatchIn(b)
+    }
+
+    /** SMS complet (avec ID de transaction ou référence) : MTN envoie aussi un doublon court sans ID. */
+    private fun hasRef(body: String) = Regex("(id transaction|ref\\s*:|reference|no de transaction)").containsMatchIn(norm(body))
+
+    /** « Nouveau solde … 247075 FCFA » : uniquement cette phrase (l'ID qui suit reste lisible). */
+    private val SOLDE_PHRASE = Regex("(nouveau\\s+)?solde[^\\d]{0,40}[\\d][\\d\\s\\u00A0.,]*(\\s*f\\s?cfa|\\s*f\\b)?", RegexOption.IGNORE_CASE)
+
     /** SMS de confirmation de cet envoi : numéro du client + réussite, reçu après [since]. */
     private fun findConfirmation(ctx: Context, op: Operation, since: Long): Found? {
         val tail = tail8(op.phoneNumber)
@@ -69,15 +92,19 @@ object SmsProof {
             )?.use { c ->
                 val iA = c.getColumnIndex(Telephony.Sms.ADDRESS); val iB = c.getColumnIndex(Telephony.Sms.BODY)
                 val iD = c.getColumnIndex(Telephony.Sms.DATE); val iT = c.getColumnIndex(Telephony.Sms.THREAD_ID)
+                var best: Found? = null
                 while (c.moveToNext()) {
                     val body = c.getString(iB) ?: continue
                     val digits = body.filter { it.isDigit() }
                     if (!digits.contains(tail)) continue
-                    if (SmsReader.isIncomingTransfer(body) || !SmsReader.isSuccess(body)) continue
+                    if (SmsReader.isIncomingTransfer(body) || !isConfirmation(body)) continue
                     // montant présent (100000 / 100 000 / 100000.00) : renforce la correspondance
                     if (!body.replace(Regex("[\\s\\u00A0.,]"), "").contains(amount)) continue
-                    return Found(body, c.getString(iA) ?: "", c.getLong(iT), c.getLong(iD))
+                    val f = Found(body, c.getString(iA) ?: "", c.getLong(iT), c.getLong(iD))
+                    if (hasRef(body)) return f          // le SMS complet, avec l'ID de transaction
+                    if (best == null) best = f
                 }
+                if (best != null) return best
             }
         } catch (_: Exception) {}
         return null
@@ -185,8 +212,10 @@ object SmsProof {
                 delay(700)
                 if (svc.foregroundPackage() != app) continue
                 texts = svc.readScreenTexts()
-                val hit = texts.filter { it.text.contains(key) || (it.text.filter { c -> c.isDigit() }.contains(tail) && SmsReader.isSuccess(it.text)) }
-                    .maxByOrNull { it.rect.bottom }   // le plus récent est en bas
+                val cands = texts.filter { it.text.contains(key) || (it.text.filter { c -> c.isDigit() }.contains(tail) && isConfirmation(it.text)) }
+                val hit = (cands.filter { it.text.trim() == f.body.trim() }.takeIf { it.isNotEmpty() }
+                    ?: cands.filter { !hasRef(f.body) || hasRef(it.text) }.takeIf { it.isNotEmpty() }
+                    ?: cands).maxByOrNull { it.rect.bottom }   // le plus récent est en bas
                 // Conversation réellement ouverte : champ de saisie présent. Sinon c'est la
                 // LISTE des conversations (aperçu tronqué) : on ouvre la conversation.
                 if (!svc.hasEditableField()) {
@@ -208,24 +237,28 @@ object SmsProof {
             // 4) floutage : solde + autres messages ; cadre autour du message
             val bmp = shot.copy(Bitmap.Config.ARGB_8888, true)
             val tr = Rect(target.rect)
-            val soldeIdx = SOLDE.find(target.text)?.range?.first
-            var soldeOk = soldeIdx == null
-            if (soldeIdx != null) {
-                val r = svc.charRange(target.node, soldeIdx, minOf(100, target.text.length - soldeIdx))
-                val band = if (r != null) {
-                    // Position exacte : du début de « Nouveau Solde » jusqu'à la fin du message.
-                    // Sur la ligne où il commence, seule la partie à droite est floutée.
-                    val line = Rect(r.left - 4, r.top - 4, tr.right, r.bottom + 4)
-                    pixelate(bmp, line)
-                    Rect(tr.left, r.bottom + 4, tr.right, tr.bottom)
+            val sm = SOLDE_PHRASE.find(target.text)
+            var soldeOk = sm == null
+            if (sm != null) {
+                val st = sm.range.first; val len = sm.range.last - st + 1
+                val rects = svc.charRects(target.node, st, len)
+                if (rects.isNotEmpty()) {
+                    // Une bande par ligne, couvrant seulement les caractères du solde.
+                    val lines = mutableListOf<Rect>()
+                    for (r in rects.sortedBy { it.top }) {
+                        val cy = r.centerY()
+                        val ln = lines.firstOrNull { cy in it.top..it.bottom }
+                        if (ln != null) ln.union(r) else lines.add(Rect(r))
+                    }
+                    lines.forEach { u -> pixelate(bmp, Rect(u.left - 6, u.top - 4, u.right + 6, u.bottom + 4)) }
                 } else {
-                    // Repli : ligne estimée (≈ 36 caractères par ligne) — seule la fin du message.
+                    // Repli : lignes estimées (≈ 36 caractères par ligne) de la phrase du solde.
                     val lines = maxOf(1, Math.round(target.text.length / 36f))
                     val lineH = tr.height() / lines.toFloat()
-                    val li = minOf(lines - 1, (soldeIdx / 36f).toInt())
-                    Rect(tr.left, (tr.top + li * lineH).toInt(), tr.right, tr.bottom)
+                    val l1 = minOf(lines - 1, (st / 36f).toInt()); val l2 = minOf(lines - 1, ((st + len) / 36f).toInt())
+                    pixelate(bmp, Rect(tr.left, (tr.top + l1 * lineH).toInt(), tr.right, (tr.top + (l2 + 1) * lineH).toInt()))
                 }
-                pixelate(bmp, band); soldeOk = true
+                soldeOk = true
             }
             for (t in texts) {
                 if (t.node == target.node) continue
