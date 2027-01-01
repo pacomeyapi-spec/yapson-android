@@ -190,7 +190,7 @@ object SmsProof {
                 // Conversation réellement ouverte : champ de saisie présent. Sinon c'est la
                 // LISTE des conversations (aperçu tronqué) : on ouvre la conversation.
                 if (!svc.hasEditableField()) {
-                    if (hit != null && !clicked) { clicked = svc.clickNode(hit.node); if (clicked) log("📷 Liste des conversations : ouverture de la conversation") }
+                    if (hit != null && !clicked) { clicked = svc.tapForProof(hit.node); if (clicked) log("📷 Liste des conversations : ouverture de la conversation") }
                     continue
                 }
                 // Message affiché EN ENTIER : plusieurs lignes, montant présent dans le texte.

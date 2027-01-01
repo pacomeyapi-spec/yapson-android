@@ -190,7 +190,7 @@ class UssdAccessibilityService : AccessibilityService() {
     }
 
     /** Appui sur un élément (ou son premier parent cliquable). Utilisé seulement dans l'appli SMS. */
-    fun clickNode(node: AccessibilityNodeInfo): Boolean {
+    fun tapForProof(node: AccessibilityNodeInfo): Boolean {
         var n: AccessibilityNodeInfo? = node
         var k = 0
         while (n != null && k < 6) {
