@@ -22,6 +22,7 @@
 
     <!-- Android 11+ : voir les applis lançables pour remettre l'appli d'avant après la capture SMS -->
     <queries>
+        <package android:name="com.google.android.apps.messaging"/>
         <intent>
             <action android:name="android.intent.action.MAIN"/>
             <category android:name="android.intent.category.LAUNCHER"/>

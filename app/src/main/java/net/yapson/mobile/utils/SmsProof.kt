@@ -83,23 +83,48 @@ object SmsProof {
         return null
     }
 
-    /** Ouvre la conversation dans l'appli SMS par défaut. */
-    private fun openConversation(ctx: Context, f: Found): Boolean {
-        val pkg = try { Telephony.Sms.getDefaultSmsPackage(ctx) } catch (_: Exception) { null }
+    private const val GOOGLE_MESSAGES = "com.google.android.apps.messaging"
+
+    private fun installed(ctx: Context, pkg: String): Boolean =
+        try { ctx.packageManager.getLaunchIntentForPackage(pkg) != null } catch (_: Exception) { false }
+
+    /** YapMessage : l'appli Yapson dont le nom est « YapMessage » (paquet lu sur le téléphone). */
+    private fun isYapMessage(ctx: Context, pkg: String): Boolean = try {
+        val low = pkg.lowercase()
+        val label = ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(pkg, 0)).toString().lowercase()
+        low.contains("yap") && (label.contains("yapmessage") || label.contains("yap message") || low.contains("message"))
+    } catch (_: Exception) { false }
+
+    private fun findYapMessage(ctx: Context): String? = try {
+        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        ctx.packageManager.queryIntentActivities(main, 0).map { it.activityInfo.packageName }.distinct()
+            .firstOrNull { isYapMessage(ctx, it) }
+    } catch (_: Exception) { null }
+
+    /**
+     * Appli SMS à utiliser : Google Messages ou YapMessage UNIQUEMENT (jamais Samsung
+     * Messages ni une autre). L'appli par défaut d'abord si c'est l'une des deux,
+     * sinon Google Messages, sinon YapMessage. Null : aucune des deux installée.
+     */
+    fun chooseSmsApp(ctx: Context): String? {
+        val def = try { Telephony.Sms.getDefaultSmsPackage(ctx) } catch (_: Exception) { null }
+        if (def != null && (def == GOOGLE_MESSAGES || isYapMessage(ctx, def))) return def
+        if (installed(ctx, GOOGLE_MESSAGES)) return GOOGLE_MESSAGES
+        return findYapMessage(ctx)
+    }
+
+    /** Ouvre la conversation de l'expéditeur dans l'appli choisie (jamais une autre). */
+    private fun openConversation(ctx: Context, f: Found, pkg: String): Boolean {
         val intents = listOf(
-            Intent(Intent.ACTION_VIEW, Uri.parse("content://mms-sms/conversations/${f.threadId}")),
-            Intent(Intent.ACTION_VIEW, Uri.parse("sms:" + Uri.encode(f.address)))
+            Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + f.address)),
+            Intent(Intent.ACTION_VIEW, Uri.parse("sms:" + f.address)),
+            Intent(Intent.ACTION_VIEW, Uri.parse("content://mms-sms/conversations/${f.threadId}"))
         )
         for (base in intents) {
-            for (withPkg in listOf(true, false)) {
-                if (withPkg && pkg == null) continue
-                try {
-                    val i = Intent(base).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    if (withPkg) i.setPackage(pkg)
-                    ctx.startActivity(i)
-                    return true
-                } catch (_: Exception) {}
-            }
+            try {
+                ctx.startActivity(Intent(base).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                return true
+            } catch (_: Exception) {}
         }
         return false
     }
@@ -144,23 +169,37 @@ object SmsProof {
             if (f == null) { log("📷 SMS de confirmation introuvable"); send(op, null, prevPkg, "SMS de confirmation introuvable dans le téléphone"); return }
 
             // 2) la conversation à l'écran
-            opened = withContext(Dispatchers.Main) { openConversation(ctx, f) }
-            if (!opened) { send(op, null, prevPkg, "Impossible d'ouvrir l'appli SMS"); return }
+            val app = chooseSmsApp(ctx)
+            if (app == null) { send(op, null, prevPkg, "Ni Google Messages ni YapMessage installée sur le téléphone"); return }
+            opened = withContext(Dispatchers.Main) { openConversation(ctx, f, app) }
+            if (!opened) { send(op, null, prevPkg, "Impossible d'ouvrir la conversation dans $app"); return }
             val tail = tail8(op.phoneNumber)
             val key = f.body.trim().take(32)
+            val amountTxt = op.amount.toLong().toString()
+            val screenH = ctx.resources.displayMetrics.heightPixels
             var target: UssdAccessibilityService.ScreenText? = null
             var texts: List<UssdAccessibilityService.ScreenText> = emptyList()
+            var clicked = false
             val until2 = System.currentTimeMillis() + SCREEN_WAIT_MS
             while (System.currentTimeMillis() < until2) {
                 delay(700)
+                if (svc.foregroundPackage() != app) continue
                 texts = svc.readScreenTexts()
-                target = texts.filter { it.text.contains(key) || (it.text.filter { c -> c.isDigit() }.contains(tail) && SmsReader.isSuccess(it.text)) }
+                val hit = texts.filter { it.text.contains(key) || (it.text.filter { c -> c.isDigit() }.contains(tail) && SmsReader.isSuccess(it.text)) }
                     .maxByOrNull { it.rect.bottom }   // le plus récent est en bas
-                if (target != null) break
+                // Conversation réellement ouverte : champ de saisie présent. Sinon c'est la
+                // LISTE des conversations (aperçu tronqué) : on ouvre la conversation.
+                if (!svc.hasEditableField()) {
+                    if (hit != null && !clicked) { clicked = svc.clickNode(hit.node); if (clicked) log("📷 Liste des conversations : ouverture de la conversation") }
+                    continue
+                }
+                // Message affiché EN ENTIER : plusieurs lignes, montant présent dans le texte.
+                if (hit != null && hit.rect.height() >= screenH * 0.045f &&
+                    hit.text.replace(Regex("[\\s\\u00A0.,]"), "").contains(amountTxt)) { target = hit; break }
             }
             val fg = svc.foregroundPackage()
-            if (target == null) { log("📷 Message non affiché ($fg)"); send(op, null, fg, "Le message de confirmation ne s'est pas affiché dans l'appli SMS ($fg)"); return }
-            delay(400)
+            if (target == null) { log("📷 Conversation non affichée correctement ($fg)"); send(op, null, fg, "La conversation du SMS de confirmation ne s'est pas affichée correctement ($fg) — aucune capture envoyée"); return }
+            delay(500)
 
             // 3) capture
             val shot = suspendCancellableCoroutine<Bitmap?> { cont -> svc.captureScreen { b -> if (cont.isActive) cont.resume(b) } }
@@ -173,12 +212,18 @@ object SmsProof {
             var soldeOk = soldeIdx == null
             if (soldeIdx != null) {
                 val r = svc.charRange(target.node, soldeIdx, minOf(100, target.text.length - soldeIdx))
-                val band = if (r != null) Rect(tr.left, r.top - 4, tr.right, maxOf(r.bottom + 4, tr.bottom))
-                else {
-                    // Repli : position proportionnelle dans le texte, une ligne de marge au-dessus.
-                    val frac = soldeIdx.toFloat() / maxOf(1, target.text.length)
-                    val lineH = maxOf(24, (tr.height() * 0.12f).toInt())
-                    Rect(tr.left, (tr.top + tr.height() * frac).toInt() - lineH, tr.right, tr.bottom)
+                val band = if (r != null) {
+                    // Position exacte : du début de « Nouveau Solde » jusqu'à la fin du message.
+                    // Sur la ligne où il commence, seule la partie à droite est floutée.
+                    val line = Rect(r.left - 4, r.top - 4, tr.right, r.bottom + 4)
+                    pixelate(bmp, line)
+                    Rect(tr.left, r.bottom + 4, tr.right, tr.bottom)
+                } else {
+                    // Repli : ligne estimée (≈ 36 caractères par ligne) — seule la fin du message.
+                    val lines = maxOf(1, Math.round(target.text.length / 36f))
+                    val lineH = tr.height() / lines.toFloat()
+                    val li = minOf(lines - 1, (soldeIdx / 36f).toInt())
+                    Rect(tr.left, (tr.top + li * lineH).toInt(), tr.right, tr.bottom)
                 }
                 pixelate(bmp, band); soldeOk = true
             }

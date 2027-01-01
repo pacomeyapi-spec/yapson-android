@@ -174,6 +174,32 @@ class UssdAccessibilityService : AccessibilityService() {
         } catch (_: Exception) { null }
     }
 
+    /** Vrai si la fenêtre au premier plan contient un champ de saisie (conversation SMS ouverte). */
+    fun hasEditableField(): Boolean {
+        return try {
+            val root = rootInActiveWindow ?: return false
+            val queue = ArrayDeque<AccessibilityNodeInfo>(); queue.add(root)
+            var seen = 0
+            while (queue.isNotEmpty() && seen < 3000) {
+                val n = queue.removeFirst(); seen++
+                if (n.isEditable) return true
+                for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+            }
+            false
+        } catch (_: Exception) { false }
+    }
+
+    /** Appui sur un élément (ou son premier parent cliquable). Utilisé seulement dans l'appli SMS. */
+    fun clickNode(node: AccessibilityNodeInfo): Boolean {
+        var n: AccessibilityNodeInfo? = node
+        var k = 0
+        while (n != null && k < 6) {
+            if (n.isClickable) return try { n.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Exception) { false }
+            n = n.parent; k++
+        }
+        return false
+    }
+
     /** Retour à l'écran d'accueil (action système, comme le bouton du téléphone). */
     fun goHome() { try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) {} }
 
