@@ -273,14 +273,14 @@ class YapsonService : Service() {
 
         // 1re fois : un petit retrait sonde révèle le solde par SMS.
         val sonde = !Prefs.autoProbeDone || Prefs.autoProbeSlot != cfg.simSlot
-        var solde = 0
+        var solde = 0L
         if (!sonde) {
             if (latest == null) { log("⏳ Retrait auto: aucun SMS +454"); return }
             if (latest.ts <= Prefs.autoLastSmsTs) { log("⏳ Retrait auto: pas de nouveau SMS +454"); return }
             val bal = SmsReader.parseSolde(latest.body)
             if (bal == null) { log("⚠️ Retrait auto: solde illisible"); return }
             solde = bal
-            val minimum = cfg.retraitMin + Math.ceil(cfg.retraitMin * cfg.retraitFeePct / 100.0).toInt()
+            val minimum = (cfg.retraitMin + Math.ceil(cfg.retraitMin * cfg.retraitFeePct / 100.0).toInt()).toLong()
             if (solde < minimum) { log("⏳ Retrait auto: solde $solde < $minimum (retrait min ${cfg.retraitMin} + frais)"); return }
             Prefs.autoLastSmsTs = latest.ts
         } else {
@@ -288,7 +288,7 @@ class YapsonService : Service() {
             log("⚡ Retrait auto: retrait sonde ${cfg.probeAmount}F pour révéler le solde")
         }
 
-        val op = ApiClient.createAutoRetrait(if (sonde) -1 else solde)
+        val op = ApiClient.createAutoRetrait(if (sonde) -1 else solde.toInt())
         if (op == null) { autoCooldown("une demande de retrait refusée"); return }
         if (op.skip || op.ussdSteps.isNullOrEmpty()) { log("⏳ Retrait auto: rien à retirer pour l'instant"); return }
 
